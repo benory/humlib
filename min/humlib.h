@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Tue Aug 18 13:40:26 PDT 2026
+// Last Modified: Fri Dec  4 11:13:44 CET 2026
 // Filename:      min/humlib.h
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.h
 // Syntax:        C++11
@@ -5940,6 +5940,9 @@ class Tool_1520ify : public HumTool {
 		void        fixEditorialAccidentals(HumdrumFile& infile);
 		void        fixInstrumentAbbreviations(HumdrumFile& infile);
 		void        addTerminalLongs   (HumdrumFile& infile);
+		bool        isInternalSectionBoundary(HumdrumFile& infile, int lineindex);
+		bool        markPreviousNoteAsLong(HTp token, bool stopAtRest);
+		std::string getVoicesReference(HumdrumFile& infile);
 		void        deleteDummyTranspositions(HumdrumFile& infile);
 		std::string getDate            (void);
 		int         getYear            (void);
@@ -9182,6 +9185,43 @@ class Tool_instinfo : public HumTool {
 		std::map<int, std::string> m_iname;  // instrument name, e.g., *I"flute
 		std::map<int, std::string> m_iabbr;  // instrument name, e.g., *I'flt.
 		std::map<int, std::string> m_inum;   // instrument number, e.g., *I#2
+
+};
+
+
+class Tool_jrpize : public HumTool {
+	public:
+		            Tool_jrpize       (void);
+		           ~Tool_jrpize       () {};
+
+		bool        run                (HumdrumFileSet& infiles);
+		bool        run                (HumdrumFile& infile);
+		bool        run                (const std::string& indata, std::ostream& out);
+		bool        run                (HumdrumFile& infile, std::ostream& out);
+
+	protected:
+		void        initialize         (HumdrumFile& infile);
+		void        processFile        (HumdrumFile& infile);
+		void        updateKeySignatures(HumdrumFile& infile, int lineindex);
+		void        checkDataLine      (HumdrumFile& infile, int lineindex);
+		void        clearStates        (void);
+		void        addBibliographicRecords(HumdrumFile& infile);
+		void        deleteBreaks       (HumdrumFile& infile);
+		void        fixEditorialAccidentals(HumdrumFile& infile);
+		void        fixInstrumentAbbreviations(HumdrumFile& infile);
+		void        addTerminalLongs   (HumdrumFile& infile);
+		bool        isInternalSectionBoundary(HumdrumFile& infile, int lineindex);
+		bool        markPreviousNoteAsLong(HTp token, bool stopAtRest);
+		std::string getVoicesReference(HumdrumFile& infile);
+		void        deleteDummyTranspositions(HumdrumFile& infile);
+		std::string getDate            (void);
+		int         getYear            (void);
+		void        adjustSystemDecoration(HumdrumFile& infile);
+
+	private:
+		std::vector<std::vector<int>>  m_pstates;
+		std::vector<std::vector<int>>  m_kstates;
+		std::vector<std::vector<bool>> m_estates;
 
 };
 

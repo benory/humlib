@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -33,6 +34,170 @@ using namespace pugi;
 namespace hum {
 
 // START_MERGE
+
+// Preserve visual segnos independently of playback instructions.  Graphical
+// recovery is deliberately conservative: a mark must clearly favor another
+// staff/onset before the MusicXML attachment is overridden.
+struct SegnoStaff {
+	int part;
+	int staff;
+	double distance;
+	double height;
+	double top;
+	bool positioned;
+};
+
+static double segnoStaffDistance(double y, const SegnoStaff& staff) {
+	if (y > staff.top) return y - staff.top;
+	if (y < staff.top - staff.height) return staff.top - staff.height - y;
+	return 0.0;
+}
+
+static void preserveSegnos(HumGrid& grid, vector<MxmlPart>& parts,
+		xml_document& doc, bool recover) {
+	vector<SegnoStaff> staves;
+	for (int p=0; p<(int)parts.size(); ++p) {
+		for (int s=0; s<parts[p].getStaffCount(); ++s) {
+			double distance = -1.0;
+			for (auto layout : doc.child("score-partwise").child("defaults").children("staff-layout")) {
+				if (!layout.attribute("number") || layout.attribute("number").as_int() == s + 1) {
+					if (layout.child("staff-distance")) distance = layout.child("staff-distance").text().as_double();
+				}
+			}
+			staves.push_back({p, s, distance, 40.0, 0.0, false});
+		}
+	}
+	for (int m=0; m<(int)grid.size(); ++m) {
+		// Staff distances persist until updated at a subsequent system.
+		for (auto& staff : staves) {
+			if (m >= parts[staff.part].getMeasureCount()) continue;
+			for (auto event : parts[staff.part].getMeasure(m)->getEventList()) {
+				xml_node node = event->getNode();
+				if (event->getElementName() == "print") {
+					for (auto layout : node.children("staff-layout")) {
+						int number = layout.attribute("number").as_int(1);
+						if (number == staff.staff + 1 && layout.child("staff-distance")) {
+							staff.distance = layout.child("staff-distance").text().as_double();
+						}
+					}
+				} else if (event->getElementName() == "attributes") {
+					for (auto details : node.children("staff-details")) {
+						if (details.attribute("number").as_int(1) != staff.staff + 1) continue;
+						int lines = details.child("staff-lines").text().as_int(5);
+						double size = details.child("staff-size").text().as_double(100.0);
+						staff.height = max(0, lines - 1) * 10.0 * size / 100.0;
+					}
+				}
+			}
+		}
+		for (int s=0; s<(int)staves.size(); ++s) {
+			staves[s].positioned = (s == 0) || (staves[s-1].positioned && staves[s].distance >= 0.0);
+			staves[s].top = s == 0 ? 0.0 : staves[s-1].top - staves[s-1].height - staves[s].distance;
+		}
+		for (int p=0; p<(int)parts.size(); ++p) {
+			if (m >= parts[p].getMeasureCount()) continue;
+			for (auto event : parts[p].getMeasure(m)->getEventList()) {
+				xml_node direction = event->getNode();
+				if (event->getElementName() != "direction") continue;
+				for (auto type : direction.children("direction-type")) {
+					for (auto sign : type.children("segno")) {
+						int source = -1;
+						int staffnum = direction.child("staff").text().as_int(1) - 1;
+						for (int s=0; s<(int)staves.size(); ++s) {
+							if (staves[s].part == p && staves[s].staff == staffnum) source = s;
+						}
+						if (source < 0) {
+							cerr << "musicxml2hum: segno has invalid staff in measure " << m + 1 << "; using staff 1.\n";
+							for (int s=0; s<(int)staves.size(); ++s) if (staves[s].part == p && staves[s].staff == 0) source = s;
+						}
+						if (source < 0) continue;
+						int target = source;
+						bool below = string(direction.attribute("placement").value()) == "below";
+						bool uncertain = false;
+						if (recover && sign.attribute("default-y") && staves[source].positioned) {
+							double y = staves[source].top + sign.attribute("default-y").as_double() + sign.attribute("relative-y").as_double();
+							double best = 1e9, second = 1e9;
+							int nearest = source;
+							for (int s=0; s<(int)staves.size(); ++s) {
+								if (!staves[s].positioned) continue;
+								double d = segnoStaffDistance(y, staves[s]);
+								if (d < best) { second = best; best = d; nearest = s; }
+								else if (d < second) second = d;
+							}
+							if ((nearest == source && best > 30.0) || second - best < 15.0) uncertain = true;
+							if (nearest != source) {
+								if (best <= 30.0 && second - best >= 15.0
+										&& segnoStaffDistance(y, staves[source]) - best >= 20.0) target = nearest;
+								else uncertain = true;
+							}
+							below = y < staves[target].top - staves[target].height / 2.0;
+						} else if (recover && (abs(sign.attribute("relative-y").as_double()) > 40.0
+								|| sign.attribute("default-y").as_double() < -70.0)) {
+							uncertain = true;
+						}
+
+						HumNum encoded = event->getStartTime();
+						if (direction.child("offset") && event->getQTicks() > 0) {
+							encoded += HumNum(direction.child("offset").text().as_double()) / HumNum(static_cast<double>(event->getQTicks()));
+						}
+						HumNum time = encoded;
+						int voice = 0;
+						// default-x for a direction is relative to its musical anchor,
+						// whereas note default-x is relative to the measure start.
+						MxmlEvent* anchor = NULL;
+						double anchorDistance = 1e9;
+						for (auto note : parts[p].getMeasure(m)->getEventList()) {
+							if (note->getElementName() != "note" || note->isGrace()
+									|| note->getStaffNumber() - 1 != staves[source].staff
+									|| !note->getNode().attribute("default-x")) continue;
+							double d = abs((note->getStartTime() - encoded).getFloat());
+							if (d < anchorDistance) { anchor = note; anchorDistance = d; }
+						}
+						double shift = sign.attribute("default-x").as_double() + sign.attribute("relative-x").as_double();
+						if (recover && abs(shift) > 15.0) {
+							MxmlEvent* nearest = NULL;
+							double best = 1e9, second = 1e9;
+							double x = anchor ? anchor->getNode().attribute("default-x").as_double() + shift : 0.0;
+							if (anchor) for (auto note : parts[staves[target].part].getMeasure(m)->getEventList()) {
+								if (note->getElementName() != "note" || note->isGrace()
+										|| note->getStaffNumber() - 1 != staves[target].staff
+										|| !note->getNode().attribute("default-x")) continue;
+								double d = abs(note->getNode().attribute("default-x").as_double() - x);
+								if (d < best) {
+									if (!nearest || nearest->getStartTime() != note->getStartTime()) second = best;
+									best = d; nearest = note;
+								} else if (!nearest || nearest->getStartTime() != note->getStartTime()) second = min(second, d);
+							}
+							if (nearest && best <= 30.0 && second - best >= 10.0) {
+								time = nearest->getStartTime();
+								voice = max(0, nearest->getVoiceIndex());
+							} else uncertain = true;
+						}
+						if (uncertain) {
+							// A failed inference must not leave a partially moved mark.
+							target = source; time = encoded; voice = 0;
+							below = string(direction.attribute("placement").value()) == "below";
+							cerr << "musicxml2hum: ambiguous segno placement in measure " << m + 1
+									<< ", part " << p + 1 << "; keeping encoded staff/time.\n";
+						}
+						GridMeasure* measure = grid.at(m);
+						auto point = measure->begin();
+						while (point != measure->end() && (!(*point)->isNoteSlice() || (*point)->getTimestamp() < time)) ++point;
+						if (measure->empty()) continue;
+						GridSlice* model = point == measure->end() ? measure->back() : *point;
+						GridSlice* layout = new GridSlice(measure, time, SliceType::Layouts);
+						layout->initializeBySlice(model);
+						GridStaff* staff = layout->at(staves[target].part)->at(staves[target].staff);
+						while ((int)staff->size() <= voice) staff->push_back(new GridVoice);
+						staff->at(voice)->setToken(new HumdrumToken(below ? "!LO:TX:b:t=[segno]" : "!LO:TX:a:t=[segno]"));
+						measure->insert(point, layout);
+					}
+				}
+			}
+		}
+	}
+}
+
 
 //////////////////////////////
 //
@@ -45,6 +210,7 @@ Tool_musicxml2hum::Tool_musicxml2hum(void) {
 
 	define("r|recip=b", "output **recip spine");
 	define("s|stems=b", "include stems in output");
+	define("no-segno-placement=b", "preserve encoded segno staff/time without graphical recovery");
 
 	VoiceDebugQ = false;
 	DebugQ = false;
@@ -137,6 +303,7 @@ bool Tool_musicxml2hum::convert(ostream& out, xml_document& doc) {
 
 	HumGrid outdata;
 	status &= stitchParts(outdata, partids, partinfo, partcontent, partdata);
+	preserveSegnos(outdata, partdata, doc, !getBoolean("no-segno-placement"));
 
 	if (outdata.size() > 2) {
 		if (outdata.at(0)->getDuration() == 0) {
@@ -277,7 +444,7 @@ bool Tool_musicxml2hum::convert(ostream& out, xml_document& doc) {
 
 	for (int i=0; i<(int)partdata.size(); i++) {
 		if (partdata[i].hasEditorialAccidental()) {
-			out << "!!!RDF**kern: i = editorial accidentalZ" << endl;
+			out << "!!!RDF**kern: i = editorial accidental" << endl;
 			break;
 		}
 	}

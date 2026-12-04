@@ -1015,6 +1015,15 @@ tool-1520ify.o: tool-1520ify.cpp tool-1520ify.h \
   HumHash.h HumParamSet.h HumdrumFileStream.h \
   tool-shed.h Convert.h HumRegex.h
 
+tool-jrpize.o: tool-jrpize.cpp tool-jrpize.h \
+  HumTool.h Options.h HumdrumFileSet.h \
+  HumdrumFile.h HumdrumFileContent.h \
+  HumdrumFileStructure.h HumdrumFileBase.h \
+  HumSignifiers.h HumSignifier.h HumdrumLine.h \
+  HumdrumToken.h HumNum.h HumAddress.h \
+  HumHash.h HumParamSet.h HumdrumFileStream.h \
+  tool-shed.h Convert.h HumRegex.h
+
 tool-addic.o: tool-addic.cpp tool-addic.h HumTool.h \
   Options.h HumdrumFileSet.h HumdrumFile.h \
   HumdrumFileContent.h HumdrumFileStructure.h \
@@ -1327,7 +1336,7 @@ tool-filter.o: tool-filter.cpp tool-filter.h \
   tool-thru.h tool-tie.h tool-timebase.h \
   tool-transpose.h tool-tremolo.h \
   tool-trillspell.h tool-triad.h tool-tspos.h \
-  tool-vcross.h tool-1520ify.h
+  tool-vcross.h tool-1520ify.h tool-jrpize.h
 
 tool-fixps.o: tool-fixps.cpp tool-fixps.h HumTool.h \
   Options.h HumdrumFileSet.h HumdrumFile.h \

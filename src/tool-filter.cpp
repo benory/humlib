@@ -103,6 +103,7 @@
 #include "tool-tspos.h"
 #include "tool-vcross.h"
 #include "tool-1520ify.h"
+#include "tool-jrpize.h"
 
 #include "HumRegex.h"
 
@@ -415,6 +416,8 @@ bool Tool_filter::run(HumdrumFileSet& infiles) {
 			RUNTOOL(vcross, infile, commands[i].second, status);
 		} else if (commands[i].first == "1520ify") {
 			RUNTOOL(1520ify, infile, commands[i].second, status);
+		} else if (commands[i].first == "jrpize") {
+			RUNTOOL(jrpize, infile, commands[i].second, status);
 
 		// filters with aliases:
 

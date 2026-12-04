@@ -33,6 +33,175 @@ namespace hum {
 
 // START_MERGE
 
+// Imported ties sometimes arrive as slurs. Only reinterpret a complete,
+// same-pitch span that crosses a barline in an unambiguous voice path.
+static void convertBarlineSlursToTies(HumdrumFile& infile) {
+	infile.analyzeSlurs();
+	for (int i=0; i<infile.getLineCount(); ++i) {
+		if (!infile[i].isData()) continue;
+		for (int j=0; j<infile[i].getFieldCount(); ++j) {
+			HTp start = infile.token(i, j);
+			if (!start->isKern() || start->isNull() || start->isRest() ||
+					start->getSubtokenCount() != 1 ||
+					count(start->begin(), start->end(), '(') != 1) continue;
+			HTp end = start->getValueHTp("auto", "slurEndId");
+			if (!end || end == start ||
+					count(end->begin(), end->end(), ')') != 1) continue;
+
+			vector<HTp> notes;
+			bool barline = false;
+			HTp current = start;
+			int pitch = Convert::kernToBase40(start);
+			while (current) {
+				if (current->isBarline()) barline = true;
+				if (current->isData() && !current->isNull()) {
+					if (!current->isKern() || current->isRest() ||
+							current->getSubtokenCount() != 1 ||
+							current->getDuration() <= 0 ||
+							Convert::kernToBase40(current) != pitch) break;
+					notes.push_back(current);
+				}
+				if (current == end) break;
+				// Splits and merges require a musical decision, so leave them alone.
+				if (current->getNextTokenCount() != 1) break;
+				HTp next = current->getNextToken();
+				if (!next || next->getPreviousTokenCount() != 1) break;
+				current = next;
+			}
+			if (current != end || !barline || notes.size() < 2 ||
+					notes.back() != end) continue;
+
+			for (size_t n=0; n<notes.size(); ++n) {
+				string text = notes[n]->getText();
+				char slur = n == 0 ? '(' : (n+1 == notes.size() ? ')' : '\0');
+				if (slur) text.erase(text.find(slur), 1);
+				bool incoming = n > 0 || text.find_first_of("_]") != string::npos;
+				bool outgoing = n+1 < notes.size() || text.find_first_of("[_") != string::npos;
+				text.erase(remove_if(text.begin(), text.end(), [](char c) {
+					return c == '[' || c == '_' || c == ']';
+				}), text.end());
+				if (incoming && outgoing) text += '_';
+				else if (incoming) text += ']';
+				else if (outgoing) text.insert(0, "[");
+				notes[n]->setText(text);
+			}
+		}
+	}
+}
+
+// Ensure motets have an opening section and number their first two parts.
+static void labelMotetParts(HumdrumFile& infile) {
+ std::string id, title, genre;
+ for (int i=0; i<infile.getLineCount(); ++i) {
+  std::string text = infile.token(i, 0)->getText();
+  if (text.compare(0, 6, "!!!id:") == 0) id = text.substr(6);
+  if (text.compare(0, 9, "!!!jrpid:") == 0) id = text.substr(9);
+  if (text.compare(0, 7, "!!!OTL:") == 0) title = text.substr(7);
+  if (text.compare(0, 7, "!!!AGN:") == 0) genre = text.substr(7);
+ }
+ auto trim = [](std::string text) {
+  auto first = text.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) return std::string();
+  return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+ };
+ id = trim(id);
+ // Source qualifiers belong in the work title, never in the section title.
+ // Repeated removal also handles nested parentheses without leaving fragments.
+ const std::regex qualifier("\\([^()]*\\)");
+ while (std::regex_search(title, qualifier)) {
+  title = std::regex_replace(title, qualifier, "");
+ }
+ title = std::regex_replace(title, std::regex("\\s+"), " ");
+ title = trim(title);
+ bool motet = std::regex_match(id, std::regex("[A-Za-z]*2[0-9]{3}")) ||
+     std::regex_search(genre, std::regex("^\\s*Motet\\b", std::regex::icase));
+ if (!motet || title.empty() ||
+     std::regex_search(title, std::regex("Magnificat", std::regex::icase))) return;
+ const std::regex sectionLabel("^!!section:", std::regex::icase);
+ bool openingSection = false;
+ int firstData = -1;
+ int openingBarline = -1;
+ for (int i=0; i<infile.getLineCount(); ++i) {
+  if (infile[i].isData()) {
+   firstData = i;
+   break;
+  }
+  if (openingBarline < 0 && infile[i].isBarline()) openingBarline = i;
+  if (std::regex_search(infile.token(i, 0)->getText(), sectionLabel)) {
+   openingSection = true;
+  }
+ }
+ if (firstData < 0) return;
+ if (!openingSection) {
+  int insertAt = openingBarline >= 0 ? openingBarline : firstData;
+  infile.insertLine(insertAt, "!!section: Prima pars: " + title);
+ }
+ int section = 0;
+ bool secondOmd = false;
+ int secondLine = -1;
+ for (int i=0; i<infile.getLineCount(); ++i) {
+  HTp token = infile.token(i, 0);
+  if (std::regex_search(token->getText(), sectionLabel)) {
+   ++section;
+   if (section > 2) break;
+   token->setText("!!section: " + std::string(section == 1 ? "Prima" : "Secunda") + " pars: " + title);
+   if (section == 2) secondLine = i;
+  } else if (section == 2 && token->compare(0, 7, "!!!OMD:") == 0) {
+   token->setText("!!!OMD: Secunda pars: " + title);
+   secondOmd = true;
+  }
+ }
+ if (secondLine >= 0 && !secondOmd) {
+  infile.insertLine(secondLine + 1, "!!!OMD: Secunda pars: " + title);
+ }
+}
+
+
+// Suppress only redundant opening display headings. Keep !!section for plots.
+static std::string openingTitleKey(std::string text) {
+ text = std::regex_replace(text, std::regex("&colon;"), ":");
+ text = std::regex_replace(text, std::regex("^\\s*prima\\s+pars\\s*:\\s*", std::regex::icase), "");
+ // Source/version qualifiers are not part of the sung title.
+ text = std::regex_replace(text, std::regex("\\s*\\([^)]*\\)"), "");
+ std::string result;
+ for (unsigned char c : text) {
+  if (std::isalnum(c) || c >= 128) result += std::tolower(c);
+  else if (!result.empty() && result.back() != ' ') result += ' ';
+ }
+ while (!result.empty() && result.back() == ' ') result.pop_back();
+ return result;
+}
+
+static void removeRedundantOpeningHeading(HumdrumFile& infile) {
+ std::vector<std::string> titles;
+ for (int i=0; i<infile.getLineCount(); ++i) {
+  std::string line = infile.token(i, 0)->getText();
+  if (line.compare(0, 7, "!!!OTL:") == 0 || line.compare(0, 8, "!!!OTL@@") == 0) {
+   auto colon = line.find(':');
+   if (colon != std::string::npos) titles.push_back(openingTitleKey(line.substr(colon+1)));
+  }
+ }
+ for (int i=0; i<infile.getLineCount(); ++i) {
+  if (infile[i].isData()) break;
+  std::string line = infile.token(i, 0)->getText();
+  if (line.compare(0, 7, "!!!OMD:") != 0) continue;
+  std::string heading = openingTitleKey(line.substr(7));
+  if (heading.empty()) continue;
+  bool redundant = false;
+  for (const auto& title : titles) {
+   if (heading == title ||
+       (heading.find(' ') != std::string::npos &&
+        title.compare(0, heading.size()+1, heading+" ") == 0)) {
+    redundant = true;
+    break;
+   }
+  }
+  if (redundant) { infile.deleteLine(i); --i; }
+ }
+}
+
+
+
 //////////////////////////////
 //
 // splitEncoderDate -- The 1520s Project workflow has often stored the encoder
@@ -154,20 +323,45 @@ static std::string getMetForMensurationLabel(const std::string& text) {
 
 //////////////////////////////
 //
-// getNearbyMensurationLabelMet -- Look below a mensuration line for a text
-//    label that specifies the actual mensuration sign.  Stop at music,
-//    barlines, or spine termination so a later section cannot affect the
-//    current mensuration block.
+// getMensurationLabelBlockEnd -- Labels can follow the barline at the start
+//    of a measure.  Allow one barline, but stop at music, a second barline,
+//    a new meter, or a spine change so later blocks cannot supply labels.
+//
+
+static int getMensurationLabelBlockEnd(HumdrumFile& infile, int mensline) {
+	bool crossedBarline = false;
+	for (int i=mensline + 1; i<infile.getLineCount(); ++i) {
+		if (infile[i].isData() || infile[i].isManipulator()) {
+			return i;
+		}
+		if (infile[i].isBarline()) {
+			if (crossedBarline) {
+				return i;
+			}
+			crossedBarline = true;
+		}
+		if (infile[i].isInterpretation()) {
+			for (int j=0; j<infile[i].getFieldCount(); ++j) {
+				HTp tok = infile.token(i, j);
+				if (tok && (tok->compare(0, 2, "*M") == 0)) {
+					return i;
+				}
+			}
+		}
+	}
+	return infile.getLineCount();
+}
+
+
+//////////////////////////////
+//
+// getNearbyMensurationLabelMet -- Look through the current mensuration block
+//    for a text label that specifies the actual mensuration sign.
 //
 
 static std::string getNearbyMensurationLabelMet(HumdrumFile& infile, int mensline) {
-	for (int i=mensline + 1; i<infile.getLineCount(); ++i) {
-		if (infile[i].isData() || infile[i].isBarline() || infile[i].isTerminator()) {
-			break;
-		}
-		if (infile[i].isInterpretation()) {
-			continue;
-		}
+	int end = getMensurationLabelBlockEnd(infile, mensline);
+	for (int i=mensline + 1; i<end; ++i) {
 		if (!infile[i].isLocalComment() && !infile[i].isGlobalComment()) {
 			continue;
 		}
@@ -189,20 +383,15 @@ static std::string getNearbyMensurationLabelMet(HumdrumFile& infile, int menslin
 
 //////////////////////////////
 //
-// deleteNearbyMensurationLabel -- After a text mensuration label has been
-//    converted into *met(...), remove the source label so it is not rendered as
-//    redundant display text.  For local comments, only delete the whole line if
-//    all fields became empty comments.
+// deleteNearbyMensurationLabel -- Remove every source label matching the
+//    converted mensuration.  Preserve other fields in mixed comment rows,
+//    and delete a local comment row only when all fields became empty.
 //
 
-static void deleteNearbyMensurationLabel(HumdrumFile& infile, int mensline) {
-	for (int i=mensline + 1; i<infile.getLineCount(); ++i) {
-		if (infile[i].isData() || infile[i].isBarline() || infile[i].isTerminator()) {
-			break;
-		}
-		if (infile[i].isInterpretation()) {
-			continue;
-		}
+static void deleteNearbyMensurationLabel(HumdrumFile& infile, int mensline,
+		const std::string& labelMet) {
+	int end = getMensurationLabelBlockEnd(infile, mensline);
+	for (int i=mensline + 1; i<end; ++i) {
 		if (!infile[i].isLocalComment() && !infile[i].isGlobalComment()) {
 			continue;
 		}
@@ -210,15 +399,8 @@ static void deleteNearbyMensurationLabel(HumdrumFile& infile, int mensline) {
 		bool changed = false;
 		for (int j=0; j<infile[i].getFieldCount(); ++j) {
 			HTp tok = infile.token(i, j);
-			if (!tok) {
+			if (!tok || (getMetForMensurationLabel(tok->getText()) != labelMet)) {
 				continue;
-			}
-			if (getMetForMensurationLabel(tok->getText()).empty()) {
-				continue;
-			}
-			if (infile[i].isGlobalComment()) {
-				infile.deleteLine(i);
-				return;
 			}
 			tok->setText("!");
 			changed = true;
@@ -238,8 +420,9 @@ static void deleteNearbyMensurationLabel(HumdrumFile& infile, int mensline) {
 		}
 		if (empty) {
 			infile.deleteLine(i);
+			--i;
+			--end;
 		}
-		return;
 	}
 }
 
@@ -300,7 +483,7 @@ static void applyMensurationLabelMetOverrides(HumdrumFile& infile) {
 					tok->setText(labelMet);
 				}
 			}
-			deleteNearbyMensurationLabel(infile, i);
+			deleteNearbyMensurationLabel(infile, i, labelMet);
 			break;
 		}
 	}
@@ -392,157 +575,13 @@ static std::string getDefaultMetForMensuration(HTp token) {
 }
 
 
-//////////////////////////////
-//
-// hasNonemptyReference -- True when a reference record exists and has content
-//    after the colon.  Used before choosing defaults that depend on whether
-//    title/opera metadata is actually present.
-//
-
-static bool hasNonemptyReference(HumdrumFile& infile, const std::string& key) {
-	std::string prefix = "!!!" + key + ":";
-	for (int i=0; i<infile.getLineCount(); ++i) {
-		if (!infile[i].isReference()) {
-			continue;
-		}
-		HTp tok = infile.token(i, 0);
-		if (!tok || (tok->compare(0, prefix.size(), prefix) != 0)) {
-			continue;
-		}
-		std::string text = tok->getText();
-		size_t colon = text.find(':');
-		if (colon == std::string::npos) {
-			return false;
-		}
-		for (size_t p=colon + 1; p<text.size(); ++p) {
-			if (!std::isspace(static_cast<unsigned char>(text[p]))) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	return false;
-}
-
-
-//////////////////////////////
-//
-// hasMuse2psRecord -- Check for an existing muse2ps layout comment so the
-//    filter does not add duplicate spacing instructions.
-//
-
-static bool hasMuse2psRecord(HumdrumFile& infile) {
-	for (int i=0; i<infile.getLineCount(); ++i) {
-		if (!infile[i].isGlobalComment()) {
-			continue;
-		}
-		HTp tok = infile.token(i, 0);
-		if (tok && (tok->compare(0, 10, "!!muse2ps:") == 0)) {
-			return true;
-		}
-	}
-
-	return false;
-}
-
-
-//////////////////////////////
-//
-// hasTextSpines -- Texted scores need slightly different muse2ps spacing from
-//    untexted scores, since **text spines change the vertical layout.
-//
-
-static bool hasTextSpines(HumdrumFile& infile) {
-	for (int i=0; i<infile.getLineCount(); ++i) {
-		if (!infile[i].isExclusive()) {
-			continue;
-		}
-		for (int j=0; j<infile[i].getFieldCount(); ++j) {
-			HTp tok = infile.token(i, j);
-			if (tok && (*tok == "**text")) {
-				return true;
-			}
-		}
-	}
-
-	return false;
-}
-
-
-//////////////////////////////
-//
-// getMuse2psSpacing -- Return the 1520s Project default muse2ps spacing string
-//    for the current number of voices, with separate defaults for texted and
-//    untexted scores.
-//
-
-static std::string getMuse2psSpacing(int voices, bool texted) {
-	if (texted) {
-		if (voices == 3) {
-			return "i2I150v90,90,120c122z18l2700t130";
-		}
-		if (voices == 4) {
-			return "i2I150v90,90,90,120c122z18l2700t130";
-		}
-		if (voices == 5) {
-			return "i2I150v75,75,75,75,110c122z18l2780t100";
-		}
-		if (voices == 6) {
-			return "i2I150v85,85,85,85,85,100z18l2550t200c122";
-		}
-		return "";
-	}
-
-	if (voices == 3) {
-		return "i2I150v90,90,120c120z18l2770t130";
-	}
-	if (voices == 4) {
-		return "i2I150v90,90,90,120c120z18l2770t130";
-	}
-	if (voices == 5) {
-		return "i2I150v90,90,90,90,120c120z18l2770t130";
-	}
-	if (voices == 6) {
-		return "i2I150v85,85,85,85,85,100z18l2550t200c122";
-	}
-
-	return "";
-}
-
-
-//////////////////////////////
-//
-// addMuse2psRecord -- Add a project-default muse2ps layout line when one is
-//    absent and the voice count has a known spacing profile.
-//
-
-static void addMuse2psRecord(HumdrumFile& infile) {
-	if (hasMuse2psRecord(infile)) {
-		return;
-	}
-
-	int voices = (int)infile.getKernSpineStartList().size();
-	std::string spacing = getMuse2psSpacing(voices, hasTextSpines(infile));
-	if (spacing.empty()) {
-		return;
-	}
-
-	std::string prefix = "C^@{COM}^";
-	if (hasNonemptyReference(infile, "OPR")) {
-		prefix = "T^@{OPR}^u^@{ONM}{. }@{OTL}^C^@{COM}^";
-	}
-
-	infile.appendLine("!!muse2ps: " + prefix + spacing);
-}
-
-
 /////////////////////////////////
 //
 // Tool_1520ify::Tool_1520ify -- Set the recognized options for the tool.
 //
 
 Tool_1520ify::Tool_1520ify(void) {
+	define("keep-segno=b", "keep segno directions without converting them to signa congruentiae");
 	define("R|no-reference-records=b",                "do not add reference records");
 	define("r|only-add-reference-records=b",          "only add reference records");
 
@@ -625,6 +664,9 @@ bool Tool_1520ify::run(HumdrumFile& infile) {
 
 void Tool_1520ify::processFile(HumdrumFile& infile) {
 
+	// Let accidental propagation and terminal-long placement recognize the ties.
+	convertBarlineSlursToTies(infile);
+
 	bool abbreviationsQ  = true;
 	bool accidentalsQ    = true;
 	bool referencesQ     = true;
@@ -695,9 +737,30 @@ void Tool_1520ify::processFile(HumdrumFile& infile) {
 	if (abbreviationsQ)  { fixInstrumentAbbreviations(infile); }
 	if (accidentalsQ)    { fixEditorialAccidentals(infile); }
 	if (referencesQ)     { addBibliographicRecords(infile); }
-	if (terminalsQ)      { addTerminalLongs(infile); }
 	if (breaksQ)         { deleteBreaks(infile); }
 	if (transpositionsQ) { deleteDummyTranspositions(infile); }
+
+	// Renaissance score imports use the exported segno as an SC placeholder.
+	// Only change standalone music-symbol directions, never prose/playback data.
+	if (!getBoolean("keep-segno")) {
+		for (int i=0; i<infile.getLineCount(); ++i) {
+			if (!infile[i].isLocalComment()) continue;
+			for (int j=0; j<infile[i].getFieldCount(); ++j) {
+				HTp token = infile.token(i, j);
+				string text = token->getText();
+				if (text.compare(0, 7, "!LO:TX:") != 0) continue;
+				size_t pos = text.find(":t=[segno]");
+				if (pos == string::npos || pos + 10 != text.size()) continue;
+				// Use Verovio's historical SC symbol. Keep the attachment and
+				// placement parameters, but remove our former workaround flag.
+				string prefix = text.substr(0, pos);
+				hum::HumRegex hre;
+				hre.replaceDestructive(prefix, "", ":sc(?=:|$)", "g");
+				text = prefix + ":t=[sc]";
+				token->setText(text);
+			}
+		}
+	}
 
 	adjustSystemDecoration(infile);
 
@@ -975,6 +1038,18 @@ void Tool_1520ify::processFile(HumdrumFile& infile) {
 	shed.run(infile);
 
 	addAllMeasureNumbers(infile);
+	labelMotetParts(infile);
+	removeRedundantOpeningHeading(infile);
+
+	// Section labels must exist before internal endings are detected. Reparse
+	// after structural edits to rebuild strand links before walking backwards.
+	if (terminalsQ) {
+		infile.createLinesFromTokens();
+		std::stringstream updated;
+		updated << infile;
+		infile.readString(updated.str());
+		addTerminalLongs(infile);
+	}
 }
 
 
@@ -1602,9 +1677,9 @@ void Tool_1520ify::deleteBreaks(HumdrumFile& infile) {
 // !!!RDF**kern: i = editorial accidental (if needed)
 // !!!ENC: Benjamin Ory
 // !!!END: 
-// !!!EED: Benjamin Ory
+// !!!EED: <PROJECT EDITOR>
 // !!!EEV: <DATE>
-// !!!YEC: Copyright <YEAR> Benjamin Ory, All Rights Reserved
+// !!!YEC: Copyright <YEAR> <PROJECT COPYRIGHT HOLDER>, All Rights Reserved
 // !!!ONB: Translated from MusicXML and edited on $DATE
 //
 
@@ -1747,7 +1822,8 @@ void Tool_1520ify::addBibliographicRecords(HumdrumFile& infile) {
 	}
 
 	// Insert the ID line right after the SEGMENT line
-	std::string idLine = "!!!id: " + id;
+	std::string idPrefix = "!!!id: ";
+	std::string idLine = idPrefix + id;
 	infile.insertLine(1, idLine);
 
 
@@ -1761,7 +1837,7 @@ void Tool_1520ify::addBibliographicRecords(HumdrumFile& infile) {
 	    if (tok->compare(0, 13, "!!!!SEGMENT: ") == 0) {
 	    	afterHeader = li + 1;
 	    }
-	    if (tok->compare(0, 7,  "!!!id: ")      == 0) {
+	    if (tok->compare(0, idPrefix.size(), idPrefix) == 0) {
 	    	afterHeader = li + 1;
 	    }
 	}
@@ -2164,18 +2240,20 @@ void Tool_1520ify::addBibliographicRecords(HumdrumFile& infile) {
 	if (refs.find("END") == refs.end()) {
 		infile.appendLine("!!!END:");
 	}
-	if (refs.find("EED") == refs.end()) {
-		infile.appendLine("!!!EED: Benjamin Ory");
+	string editor = "Benjamin Ory";
+	auto eed = refs.find("EED");
+	if (eed == refs.end()) {
+		infile.appendLine("!!!EED: " + editor);
 	}
 	if (refs.find("EEV") == refs.end()) {
 		string line = "!!!EEV: " + date;
 		infile.appendLine(line);
 	}
-	if (refs.find("YEC") == refs.end()) {
-		string line = "!!!YEC: Copyright ";
-		line += to_string(year);
-		line += " Benjamin Ory, All Rights Reserved";
-		infile.appendLine(line);
+	string copyrightHolder = "Benjamin Ory";
+	string copyright = "!!!YEC: Copyright " + to_string(year) + " " + copyrightHolder + ", All Rights Reserved";
+	auto yec = refs.find("YEC");
+	if (yec == refs.end()) {
+		infile.appendLine(copyright);
 	}
 	if (refs.find("ONB") == refs.end()) {
 		string line = "!!!ONB: Translated from MusicXML on " + date;
@@ -2221,7 +2299,6 @@ void Tool_1520ify::addBibliographicRecords(HumdrumFile& infile) {
 	    }
 	}
 
-	addMuse2psRecord(infile);
 }
 
 
